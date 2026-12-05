@@ -1,0 +1,38 @@
+# Minimal production setup: vaultwarden + daily encrypted backups to your S3 bucket.
+#
+# 1. age-keygen -o backup.key        -> keep backup.key OFFLINE, copy the age1... public key below
+# 2. replace the placeholders below, put S3 credentials in .env (S3_ACCESS_KEY, S3_SECRET_KEY)
+# 3. docker compose up -d
+# 4. docker compose exec vw-backup backup    # first backup + check it works
+#
+# Already running vaultwarden? Just add the vw-backup service to your existing compose file.
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    volumes:
+      - /srv/vaultwarden:/data
+    user: 1000:1000
+    restart: unless-stopped
+
+  vw-backup:
+    image: ghcr.io/erbelion/vw-backup:1
+    volumes:
+      - /srv/vaultwarden:/data          # same as vaultwarden, NOT read-only
+    user: 1000:1000                     # same as vaultwarden
+    restart: unless-stopped
+    environment:
+      ENCRYPTION: pubkey
+      ENCRYPTION_PUBKEY: age1...        # your age public key
+      S3_PROVIDER: AWS                  # AWS, Cloudflare, DigitalOcean, Minio, Other...
+      S3_ENDPOINT: s3.eu-central-1.amazonaws.com
+      S3_REGION: eu-central-1
+      S3_BUCKET: my-backups
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      # Optional, defaults shown:
+      # INSTANCE: vaultwarden           # folder in the bucket; change it per vaultwarden instance
+      # SCHEDULE: '30 3 * * *'          # daily at 03:30
+      # TZ: UTC
+      # KEEP_DAILY: 7
+      # KEEP_WEEKLY: 4
+      # KEEP_MONTHLY: 6

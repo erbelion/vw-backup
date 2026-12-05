@@ -1,0 +1,12 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# keys are per-deployment; only the README is tracked
+keys/*
+!keys/README.md
+
+# test runs
+tests/.tmp/

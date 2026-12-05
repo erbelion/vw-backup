@@ -1,0 +1,9 @@
+.git
+.github
+tests
+keys
+vw-data
+README.md
+compose*.yaml
+.env*
+*.key

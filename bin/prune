@@ -1,0 +1,72 @@
+#!/bin/sh
+# Grandfather-father-son retention over this INSTANCE's backups.
+#
+# Walking from newest to oldest, a backup is kept if it is the newest one in a
+# day/ISO-week/month/year that still has quota left (KEEP_DAILY, KEEP_WEEKLY,
+# KEEP_MONTHLY, KEEP_YEARLY). The newest backup is always kept.
+# Only files named exactly vw-<INSTANCE>-<timestamp>.tar.gz.age are ever touched.
+#
+# Usage: prune [--dry-run]     (or DRY_RUN=true)
+. /usr/local/bin/vwb-common.sh
+
+DRY_RUN="${DRY_RUN:-false}"
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=true
+
+check_int KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY
+setup_remote
+
+BACKUPS="$(list_backups)"
+[ -n "$BACKUPS" ] || { log "prune: no backups found, nothing to do"; exit 0; }
+
+nd=0; nw=0; nm=0; ny=0
+ld=""; lw=""; lm=""; ly=""
+first=1
+kept=0
+TO_DELETE=""
+
+for name in $BACKUPS; do
+  ts="$(name_ts "$name")"
+  day="${ts%%T*}"                 # YYYYMMDD
+  month="${day%??}"               # YYYYMM
+  year="${day%????}"              # YYYY
+  week="$(date -u -D '%Y%m%d' -d "$day" +%G-W%V)"
+
+  keep=""
+  [ "$first" = 1 ] && keep="latest" && first=0
+  if [ "$day" != "$ld" ] && [ "$nd" -lt "$KEEP_DAILY" ]; then
+    nd=$((nd + 1)); ld="$day"; keep="${keep:+$keep,}daily"
+  fi
+  if [ "$week" != "$lw" ] && [ "$nw" -lt "$KEEP_WEEKLY" ]; then
+    nw=$((nw + 1)); lw="$week"; keep="${keep:+$keep,}weekly"
+  fi
+  if [ "$month" != "$lm" ] && [ "$nm" -lt "$KEEP_MONTHLY" ]; then
+    nm=$((nm + 1)); lm="$month"; keep="${keep:+$keep,}monthly"
+  fi
+  if [ "$year" != "$ly" ] && [ "$ny" -lt "$KEEP_YEARLY" ]; then
+    ny=$((ny + 1)); ly="$year"; keep="${keep:+$keep,}yearly"
+  fi
+
+  if [ -n "$keep" ]; then
+    kept=$((kept + 1))
+    [ "$DRY_RUN" = "true" ] && log "keep   $name ($keep)"
+  else
+    TO_DELETE="$TO_DELETE $name"
+  fi
+done
+
+# paranoia: never delete everything
+[ "$kept" -gt 0 ] || die "prune: refusing, retention would keep 0 backups"
+
+deleted=0
+for name in $TO_DELETE; do
+  if [ "$DRY_RUN" = "true" ]; then
+    log "DELETE $name (dry-run)"
+  else
+    rc deletefile "$REMOTE/$name"
+    log "deleted $name"
+  fi
+  deleted=$((deleted + 1))
+done
+
+suffix=""; [ "$DRY_RUN" = "true" ] && suffix=" [dry-run]"
+log "prune: kept $kept, deleted $deleted (daily=$KEEP_DAILY weekly=$KEEP_WEEKLY monthly=$KEEP_MONTHLY yearly=$KEEP_YEARLY)$suffix"

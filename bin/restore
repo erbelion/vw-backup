@@ -1,0 +1,93 @@
+#!/bin/sh
+# Download (or take a local file), decrypt and unpack a backup into an EMPTY directory.
+# It never touches the live data directory by itself.
+#
+# Usage: restore <latest | backup-name | /path/to/backup-file> [target-dir]
+#   target-dir defaults to /restore and must be empty (or not exist).
+#
+# Decryption is chosen by file extension:
+#   .tar.gz       no decryption
+#   .tar.gz.gpg   gpg; symmetric needs ENCRYPTION_PASSPHRASE(_FILE),
+#                 public-key needs DECRYPTION_KEY_FILE (exported secret key) and,
+#                 if that key is protected, ENCRYPTION_PASSPHRASE(_FILE) to unlock it
+#   .tar.gz.age   age; needs DECRYPTION_KEY_FILE (age identity file)
+#
+# Bring the private key only for the restore; it should never live on the server.
+. /usr/local/bin/vwb-common.sh
+
+SRC="${1:-}"
+TARGET="${2:-/restore}"
+DB_FILE="${DB_FILE:-db.sqlite3}"
+
+[ -n "$SRC" ] || die "usage: restore <latest|backup-name|/path/to/backup-file> [target-dir]"
+
+if [ -e "$TARGET" ] && [ -n "$(ls -A "$TARGET" 2>/dev/null)" ]; then
+  die "target $TARGET is not empty, restore only into an empty directory"
+fi
+mkdir -p "$TARGET"
+
+umask 077
+WORK="$(mktemp -d "$WORK_ROOT/vwr.XXXXXX")"
+trap 'gpg_cleanup "$WORK"' EXIT INT TERM
+
+if [ -f "$SRC" ]; then
+  log "using local file $SRC"
+  ENC="$SRC"; NAME="$(basename "$SRC")"
+else
+  setup_remote
+  if [ "$SRC" = "latest" ]; then
+    SRC="$(list_backups | head -n 1)"
+    [ -n "$SRC" ] || die "no backups found in $REMOTE"
+  fi
+  log "downloading $REMOTE/$SRC"
+  rc copyto "$REMOTE/$SRC" "$WORK/download"
+  ENC="$WORK/download"; NAME="$SRC"
+fi
+
+have_passphrase() { [ -n "${ENCRYPTION_PASSPHRASE_FILE:-}" ] || [ -n "${ENCRYPTION_PASSPHRASE:-}" ]; }
+
+case "$NAME" in
+  *.tar.gz)
+    log "backup is not encrypted"
+    cp "$ENC" "$WORK/archive.tar.gz" ;;
+  *.tar.gz.age)
+    require DECRYPTION_KEY_FILE
+    [ -r "$DECRYPTION_KEY_FILE" ] || die "cannot read DECRYPTION_KEY_FILE: $DECRYPTION_KEY_FILE"
+    age -d -i "$DECRYPTION_KEY_FILE" -o "$WORK/archive.tar.gz" "$ENC" ;;
+  *.tar.gz.gpg)
+    H="$WORK/gnupg"; mkdir -m 700 "$H"
+    set -- --batch --yes --quiet --homedir "$H" --pinentry-mode loopback
+    if have_passphrase; then set -- "$@" --passphrase-file "$(passphrase_file "$WORK")"; fi
+    if [ -n "${DECRYPTION_KEY_FILE:-}" ]; then
+      [ -r "$DECRYPTION_KEY_FILE" ] || die "cannot read DECRYPTION_KEY_FILE: $DECRYPTION_KEY_FILE"
+      gpg "$@" --import "$DECRYPTION_KEY_FILE" 2>/dev/null || die "could not import DECRYPTION_KEY_FILE"
+    elif ! have_passphrase; then
+      die "gpg backup: set ENCRYPTION_PASSPHRASE(_FILE) (symmetric) or DECRYPTION_KEY_FILE (public key)"
+    fi
+    gpg "$@" --decrypt -o "$WORK/archive.tar.gz" "$ENC" || die "gpg decryption failed (wrong key or passphrase?)" ;;
+  *)
+    die "unknown backup file type: $NAME" ;;
+esac
+
+tar -xzf "$WORK/archive.tar.gz" -C "$TARGET"
+
+if [ -f "$TARGET/$DB_FILE" ]; then
+  CHECK="$(sqlite3 "$TARGET/$DB_FILE" 'PRAGMA integrity_check;')"
+  [ "$CHECK" = "ok" ] || die "restored database failed integrity_check: $CHECK"
+  USERS="$(sqlite3 "$TARGET/$DB_FILE" 'SELECT count(*) FROM users;' 2>/dev/null || echo '?')"
+  CIPHERS="$(sqlite3 "$TARGET/$DB_FILE" 'SELECT count(*) FROM ciphers;' 2>/dev/null || echo '?')"
+  log "database OK: users=$USERS ciphers=$CIPHERS"
+else
+  die "restored archive has no $DB_FILE"
+fi
+
+log "restored into $TARGET"
+cat >&2 <<EOF
+
+Next steps (on the host):
+  1. stop vaultwarden
+  2. move the current data dir aside (keep it until you're sure!)
+  3. move the restored files into place, fix owner (e.g. chown -R 1000:1000)
+  4. make sure there is NO old db.sqlite3-wal / db.sqlite3-shm next to the restored db
+  5. start vaultwarden
+EOF

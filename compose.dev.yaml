@@ -1,0 +1,73 @@
+# Local dev/demo: vaultwarden + Silo (S3, open-source MinIO fork) + vw-backup built from source.
+# For a real deployment use compose.yaml.
+#
+#   age-keygen -o backup.key          # keep backup.key offline; note the age1... public key
+#   cp .env.example .env              # set S3_SECRET_KEY and ENCRYPTION_PUBKEY=age1...
+#   docker compose -f compose.dev.yaml up -d --build
+#   docker compose -f compose.dev.yaml logs -f vw-backup
+#
+# Silo console: http://127.0.0.1:9001 (login with S3_ACCESS_KEY / S3_SECRET_KEY)
+services:
+    vaultwarden:
+        image: vaultwarden/server:latest
+        volumes:
+            - ${VW_DATA:-vw-data}:/data
+        environment:
+            SIGNUPS_ALLOWED: "true"
+        # vw-backup MUST run as the same user as vaultwarden (see below)
+        user: ${VW_USER:-root}
+        ports:
+            - 127.0.0.1:8080:80
+        restart: unless-stopped
+
+    vw-backup:
+        build: .
+        image: vw-backup:local # in other projects: ghcr.io/erbelion/vw-backup:1 (or @sha256:...)
+        env_file: .env
+        volumes:
+            # same data as vaultwarden; NOT :ro, SQLite in WAL mode needs to write the -shm file
+            - ${VW_DATA:-vw-data}:/data
+            # only needed for ENCRYPTION_PUBKEY_FILE (e.g. an OpenPGP key); age keys go in ENCRYPTION_PUBKEY
+            # - ./keys:/keys:ro
+        # same uid:gid as vaultwarden, otherwise SQLite side files may end up owned
+        # by the wrong user and vaultwarden can no longer open its database
+        user: ${VW_USER:-root}
+        depends_on:
+            vaultwarden:
+                condition: service_healthy
+            silo-init:
+                condition: service_completed_successfully
+        restart: unless-stopped
+
+    # --- demo S3 server: remove these two services when using an external bucket ---
+
+    silo:
+        image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+        command: server /data --console-address :9001
+        environment:
+            MINIO_ROOT_USER: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+            MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+        volumes:
+            - silo-data:/data
+        ports:
+            - 127.0.0.1:9001:9001
+        restart: unless-stopped
+
+    silo-init:
+        image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+        entrypoint: ["sh", "-c"]
+        command:
+            - |
+                until mcli alias set s3 http://silo:9000 "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY" >/dev/null 2>&1; do sleep 1; done
+                mcli mb --ignore-existing "s3/$$S3_BUCKET"
+        environment:
+            S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+            S3_SECRET_KEY: ${S3_SECRET_KEY}
+            S3_BUCKET: ${S3_BUCKET:-backups}
+        depends_on:
+            - silo
+        restart: "no"
+
+volumes:
+    vw-data:
+    silo-data:

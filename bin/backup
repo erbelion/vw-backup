@@ -1,0 +1,70 @@
+#!/bin/sh
+# Take one (optionally encrypted) backup of $DATA_DIR and upload it, then apply retention.
+# Retention runs ONLY after a verified successful upload, so if backups start
+# failing, nothing old ever gets deleted.
+. /usr/local/bin/vwb-common.sh
+
+DB_FILE="${DB_FILE:-db.sqlite3}"
+PRUNE="${PRUNE:-true}"
+
+setup_encryption
+setup_remote
+
+umask 077
+
+# --- single instance lock (cron + manual `docker exec ... backup`) ---
+LOCK="$WORK_ROOT/vw-backup.lock"
+exec 9>"$LOCK"
+flock -n 9 || die "another backup is already running"
+
+WORK="$(mktemp -d "$WORK_ROOT/vwb.XXXXXX")"
+trap 'gpg_cleanup "$WORK"' EXIT INT TERM
+STAGE="$WORK/stage"
+mkdir -p "$STAGE"
+
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+NAME="$(backup_name "$TS" "$ENC_EXT")"
+START="$(date +%s)"
+
+log "starting backup $NAME -> $REMOTE"
+[ "$ENC_KIND" = none ] && log "WARNING: ENCRYPTION=none, this backup is NOT encrypted"
+
+[ -f "$DATA_DIR/$DB_FILE" ] || die "database not found: $DATA_DIR/$DB_FILE"
+
+# 1) everything except the live database files (and configured excludes)
+set -- --exclude="./$DB_FILE" --exclude="./$DB_FILE-*"
+for x in $BACKUP_EXCLUDE; do set -- "$@" --exclude="./${x#./}"; done
+tar -C "$DATA_DIR" "$@" -cf - . | tar -C "$STAGE" -xf -
+
+# 2) consistent snapshot of the live SQLite database (safe while vaultwarden runs)
+sqlite3 -cmd ".timeout 60000" "$DATA_DIR/$DB_FILE" "VACUUM INTO '$STAGE/$DB_FILE'"
+CHECK="$(sqlite3 "$STAGE/$DB_FILE" 'PRAGMA integrity_check;')"
+[ "$CHECK" = "ok" ] || die "integrity_check failed on snapshot: $CHECK"
+
+# 3) archive + verify archive is readable
+tar -C "$STAGE" -czf "$WORK/archive.tar.gz" .
+gzip -t "$WORK/archive.tar.gz"
+tar -tzf "$WORK/archive.tar.gz" >/dev/null
+rm -rf "$STAGE"
+
+# 4) encrypt
+encrypt_file "$WORK/archive.tar.gz" "$WORK/$NAME" "$WORK"
+rm -f "$WORK/archive.tar.gz"
+
+LOCAL_SIZE="$(wc -c <"$WORK/$NAME" | tr -d ' ')"
+[ "$LOCAL_SIZE" -gt 0 ] || die "backup file is empty"
+
+# 5) upload + verify the object exists with the right size
+rc copyto "$WORK/$NAME" "$REMOTE/$NAME"
+REMOTE_SIZE="$(rc lsf --format s "$REMOTE/$NAME" 2>/dev/null || true)"
+[ "$REMOTE_SIZE" = "$LOCAL_SIZE" ] \
+  || die "upload verification failed (local=$LOCAL_SIZE remote=${REMOTE_SIZE:-missing})"
+
+log "uploaded $NAME ($LOCAL_SIZE bytes) in $(( $(date +%s) - START ))s"
+
+# 6) retention, only reached after a verified upload
+if [ "$PRUNE" = "true" ]; then
+  /usr/local/bin/prune || die "backup OK, but retention (prune) failed"
+fi
+
+log "done"

@@ -1,0 +1,12 @@
+#!/bin/sh
+# List this INSTANCE's backups (newest first): size, name
+. /usr/local/bin/vwb-common.sh
+setup_remote
+
+RE="$(backup_regex)"
+rc lsf --files-only --format "ps" --separator " " "$REMOTE" 2>/dev/null \
+  | while read -r name size; do
+      if printf '%s\n' "$name" | grep -qE "$RE"; then printf '%s %s\n' "$name" "$size"; fi
+    done \
+  | sort -r \
+  | awk '{ printf "%10.1f KiB  %s\n", $2/1024, $1 }'
