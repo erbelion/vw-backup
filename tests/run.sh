@@ -7,6 +7,9 @@
 # Spins up a real S3 server (Silo, open-source MinIO fork), fake vaultwarden data
 # with an open SQLite connection holding rows that exist ONLY in the WAL, and runs
 # backup / restore / prune / failure scenarios for every encryption mode.
+#
+# Scripts passed to containers via `sh -c '...'` are single-quoted on purpose.
+# shellcheck disable=SC2016
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -75,16 +78,19 @@ restore_ok() {
   vwb -v "$out:/restore" "$@" -- restore latest || return 1
   users="$(vwb -v "$out:/restore" -- sqlite3 /restore/db.sqlite3 'select count(*) from users')"
   [ "$users" = 5 ] || { echo "expected 5 users (incl. WAL-only rows), got $users"; return 1; }
-  [ -f "$out/attachments/abc/file.bin" ] && [ -f "$out/rsa_key.pem" ] && [ -f "$out/config.json" ] \
-    && [ -f "$out/db_20260515_152725.sqlite3" ] || { echo "missing files"; return 1; }
-  [ ! -e "$out/icon_cache" ] && [ ! -e "$out/tmp" ] && [ ! -e "$out/db.sqlite3-wal" ] \
-    && [ ! -e "$out/db.sqlite3-shm" ] || { echo "excluded files present"; return 1; }
+  local f
+  for f in attachments/abc/file.bin rsa_key.pem config.json db_20260515_152725.sqlite3; do
+    [ -f "$out/$f" ] || { echo "missing file: $f"; return 1; }
+  done
+  for f in icon_cache tmp db.sqlite3-wal db.sqlite3-shm; do
+    [ ! -e "$out/$f" ] || { echo "excluded file present: $f"; return 1; }
+  done
 }
 restore_into_fresh() { vwb -v "$(fresh_dir):/restore" "$@" -- restore latest; }
 
 encrypted_to() {
   local packets
-  # shellcheck disable=SC2016,SC2209  # single quotes are intentional, ENTRY is a string
+  # shellcheck disable=SC2209  # ENTRY is a string, not a command
   packets="$(ENTRY=sh s3 -c 'rclone -q cat "s:$0/$1" >/tmp/f && h=$(mktemp -d) && gpg --batch --homedir "$h" --list-packets /tmp/f 2>&1; true' \
     "$BUCKET/$INST" "$(latest_file)")"
   grep -qE "(keyid|ID) $1" <<<"$packets"
