@@ -186,8 +186,12 @@ A backup you have never restored is only a hope.
 ## Development
 
 ```sh
-./tests/run.sh          # needs only Docker; builds the image, starts Silo, runs ~50 checks
+./tests/run.sh          # needs only Docker; builds the image, starts Silo, runs ~60 checks
 ```
 
-CI (GitHub Actions) runs shellcheck and builds `ghcr.io/<owner>/vw-backup` for amd64 and arm64:
+CI (GitHub Actions) runs shellcheck and the end-to-end tests, then builds `ghcr.io/<owner>/vw-backup` for amd64 and arm64:
 a push to `main` publishes `edge`, a tag `v1.2.3` publishes `1.2.3`, `1.2` and `1`.
+
+## License
+
+[MIT](LICENSE)
