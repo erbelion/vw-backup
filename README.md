@@ -155,7 +155,7 @@ docker run --rm \
   -e DECRYPTION_KEY_FILE=/secret/backup.key \
   -v "$PWD/backup.key:/secret/backup.key:ro" \
   -v "$PWD/restored:/restore" \
-  ghcr.io/erbelion/vw-backup:1 restore latest     # or a file name from `list`, or a local file path
+  ghcr.io/erbelion/vw-backup:0 restore latest     # or a file name from `list`, or a local file path
 ```
 
 - age backups: `DECRYPTION_KEY_FILE` = age identity file (`backup.key`, or an SSH private key)

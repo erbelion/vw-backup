@@ -15,7 +15,7 @@ services:
     restart: unless-stopped
 
   vw-backup:
-    image: ghcr.io/erbelion/vw-backup:1
+    image: ghcr.io/erbelion/vw-backup:0
     volumes:
       - /srv/vaultwarden:/data          # same as vaultwarden, NOT read-only
     user: 1000:1000                     # same as vaultwarden

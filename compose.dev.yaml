@@ -22,7 +22,7 @@ services:
 
     vw-backup:
         build: .
-        image: vw-backup:local # in other projects: ghcr.io/erbelion/vw-backup:1 (or @sha256:...)
+        image: vw-backup:local # in other projects: ghcr.io/erbelion/vw-backup:0 (or @sha256:...)
         env_file: .env
         volumes:
             # same data as vaultwarden; NOT :ro, SQLite in WAL mode needs to write the -shm file
