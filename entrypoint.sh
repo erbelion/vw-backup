@@ -14,6 +14,7 @@ RUN_ON_START="${RUN_ON_START:-false}"
 setup_encryption
 check_int KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY
 setup_remote
+check_heartbeat_url
 [ -d "$DATA_DIR" ] || die "DATA_DIR $DATA_DIR does not exist (mount the vaultwarden data dir there)"
 
 # encryption self-test, so a broken key/passphrase setup fails at startup
@@ -28,10 +29,11 @@ supercronic -test "$CRONTAB" >/dev/null 2>&1 || die "invalid SCHEDULE: '$SCHEDUL
 
 log "instance=$INSTANCE remote=$REMOTE schedule='$SCHEDULE' TZ=$TZ"
 log "encryption: $(describe_encryption)"
+log "monitoring: $(describe_heartbeat)"
 log "retention daily=$KEEP_DAILY weekly=$KEEP_WEEKLY monthly=$KEEP_MONTHLY yearly=$KEEP_YEARLY"
 
 if [ "$RUN_ON_START" = "true" ]; then
   /usr/local/bin/backup || log "initial backup FAILED"
 fi
 
-exec supercronic -passthrough-logs "$CRONTAB"
+exec supercronic -no-reap -passthrough-logs "$CRONTAB"

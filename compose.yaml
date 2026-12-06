@@ -29,6 +29,7 @@ services:
       S3_BUCKET: my-backups
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}
+      # HEARTBEAT_URL: https://kuma.example.com/api/push/xxxx   # optional heartbeat, see README "Monitoring"
       # Optional, defaults shown:
       # INSTANCE: vaultwarden           # folder in the bucket; change it per vaultwarden instance
       # SCHEDULE: '30 3 * * *'          # daily at 03:30

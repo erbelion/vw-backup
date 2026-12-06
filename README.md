@@ -8,8 +8,9 @@ server can decrypt the backups.
 - consistent SQLite snapshot while Vaultwarden is running (`VACUUM INTO`, includes WAL data)
 - encryption: age public key (recommended), SSH key, OpenPGP key, passphrase, or none
 - grandfather-father-son retention that **never deletes anything when backups are failing**
+- heartbeat to Uptime Kuma, Healthchecks.io, Better Stack or any URL after every run
 - one image for many instances; each instance gets its own prefix in the bucket
-- small: Alpine + sqlite, gpg, age, rclone, supercronic and a few hundred lines of plain shell you can read in one sitting
+- small: ~5 MiB RAM when idle; Alpine + sqlite, gpg, age, rclone, supercronic and a few hundred lines of plain shell you can read in one sitting
 
 ## How it works
 
@@ -22,6 +23,7 @@ Once a day (default `30 3 * * *` UTC):
 5. upload to `s3://BUCKET/[S3_PREFIX/]INSTANCE/vw-INSTANCE-YYYYMMDDTHHMMSSZ.tar.gz[.gpg|.age]`
    and verify the object size
 6. **only after a verified upload**, apply retention
+7. report the result to `HEARTBEAT_URL`, if set (see [Monitoring](#monitoring))
 
 If any step fails, nothing is deleted. Retention counts backups, not days, so a week of
 failed backups does not cost you a week of old ones.
@@ -99,6 +101,30 @@ about 4 weeks back and about 6 months back. The periods overlap, so in practice 
 Only files named exactly `vw-<INSTANCE>-<timestamp>.tar.gz[.gpg|.age]` in that instance's prefix are ever
 deleted, so several instances can share a bucket.
 
+## Monitoring
+
+Set `HEARTBEAT_URL` and every backup run reports to your monitoring. Configure the monitor to alert when
+no heartbeat arrives for ~25 hours (daily schedule + 1 h grace): that also catches a dead container,
+a dead server or a stopped schedule, which the container itself could never report.
+
+The service is detected from the URL:
+
+| `HEARTBEAT_URL` | Service | Success | Failure |
+|---|---|---|---|
+| `https://kuma.example.com/api/push/<token>` | Uptime Kuma (Push monitor) | `?status=up&msg=OK: <file> (<size>)` | `?status=down&msg=<error>`, alert right away |
+| `https://hc-ping.com/<uuid>`, `https://hc.example.com/ping/<uuid>` | Healthchecks.io / self-hosted | `POST <url>` with the log (plus `/start` before the run, so run time is measured) | `POST <url>/fail` with the log |
+| `https://uptime.betterstack.com/api/v1/heartbeat/<token>` | Better Stack | `POST <url>` with the log | `POST <url>/fail` with the log |
+| anything else | generic heartbeat (Cronitor, Dead Man's Snitch, Gatus, webhooks...) | `GET <url>` | nothing; noticed by the missing heartbeat |
+
+For Uptime Kuma, paste the push URL as shown by Kuma; its `?status=up&msg=OK&ping=` part is replaced.
+Monitor settings: type **Push**, heartbeat interval **90000** seconds (25 h), retries **0**.
+
+For Healthchecks.io: schedule `30 3 * * *` (same as `SCHEDULE`), time zone UTC, grace time 1 hour.
+
+Heartbeats are retried 3 times; a failing one only logs a warning and never fails the backup. The URL is a
+secret and is never logged (only the host). Run `docker compose exec vw-backup backup` once to check
+that the heartbeat arrives.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -117,6 +143,7 @@ deleted, so several instances can share a bucket.
 | `SCHEDULE` | `30 3 * * *` | cron expression (a 7-field form with seconds and year also works) |
 | `TZ` | `UTC` | time zone for `SCHEDULE`; file names are always UTC |
 | `RUN_ON_START` | `false` | also back up right after the container starts |
+| `HEARTBEAT_URL` | – | heartbeat URL, see [Monitoring](#monitoring) |
 | `KEEP_DAILY` / `KEEP_WEEKLY` / `KEEP_MONTHLY` / `KEEP_YEARLY` | `7` / `4` / `6` / `0` | retention |
 | `PRUNE` | `true` | `false` = never delete anything (e.g. bucket lifecycle rules do it) |
 | `BACKUP_EXCLUDE` | `icon_cache tmp` | space-separated paths relative to the data dir |

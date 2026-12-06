@@ -190,3 +190,101 @@ encrypt_file() {
       age -R "$ENCRYPTION_PUBKEY_FILE" -o "$_out" "$_in" ;;
   esac
 }
+
+# ---- monitoring ---------------------------------------------------------------
+#
+# HEARTBEAT_URL (optional) receives a heartbeat after every backup run. The service is detected from the URL:
+#   .../api/push/<token>          Uptime Kuma push monitor: ?status=up|down&msg=...&ping=<ms>
+#                                 (any query string copied from Kuma is replaced)
+#   hc-ping.com/..., .../ping/... Healthchecks.io (or self-hosted): GET <url>/start,
+#                                 then POST <url> or <url>/fail with the end of the log as body
+#   .../api/v1/heartbeat/...      Better Stack: POST <url> or <url>/fail with the log
+#   anything else                 generic heartbeat: GET <url> on success only; a failed or
+#                                 missing backup is noticed by the missing heartbeat
+# A failing heartbeat only logs a warning; it never fails the backup.
+
+HEARTBEAT_URL="${HEARTBEAT_URL:-}"
+
+heartbeat_kind() {
+  case "$HEARTBEAT_URL" in
+    '') echo none ;;
+    */api/push/*) echo uptime-kuma ;;
+    *://hc-ping.com/*|*/ping/*) echo healthchecks ;;
+    */api/v1/heartbeat/*) echo betterstack ;;
+    *) echo generic ;;
+  esac
+}
+
+check_heartbeat_url() {
+  case "$HEARTBEAT_URL" in
+    ''|http://*|https://*) ;;
+    *) die "HEARTBEAT_URL must start with http:// or https://" ;;
+  esac
+}
+
+# shows only the host, the rest of the URL is a secret token
+describe_heartbeat() {
+  if [ -z "$HEARTBEAT_URL" ]; then echo "disabled (set HEARTBEAT_URL to get alerts)"; return; fi
+  echo "$(heartbeat_kind) at $(printf '%s' "$HEARTBEAT_URL" | sed -E 's#^[a-zA-Z]+://([^/?]+).*#\1#')"
+}
+
+# percent-encode everything except A-Z a-z 0-9 - . _ ~
+urlencode() {
+  printf '%s' "$1" | od -An -v -tx1 | awk '
+    BEGIN { s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+            for (i = 32; i < 127; i++) { c = sprintf("%c", i); if (index(s, c)) keep[sprintf("%02x", i)] = c } }
+    { for (i = 1; i <= NF; i++) printf "%s", (($i in keep) ? keep[$i] : "%" toupper($i)) }'
+}
+
+# send_heartbeat start|success|fail "<message>" [<log file>] [<duration ms>]
+send_heartbeat() {
+  [ -n "$HEARTBEAT_URL" ] || return 0
+  _path="${HEARTBEAT_URL%%\?*}"; _path="${_path%/}"
+  _query=""; case "$HEARTBEAT_URL" in *\?*) _query="?${HEARTBEAT_URL#*\?}" ;; esac
+  _url=""; _post=false
+  case "$(heartbeat_kind):$1" in
+    uptime-kuma:start|betterstack:start|generic:start|generic:fail) return 0 ;;
+    uptime-kuma:success) _url="$_path?status=up&msg=$(urlencode "$2")&ping=${4:-}" ;;
+    uptime-kuma:fail)    _url="$_path?status=down&msg=$(urlencode "$2")&ping=${4:-}" ;;
+    healthchecks:start)  _url="$_path/start$_query" ;;
+    *:success)           _url="$HEARTBEAT_URL"; [ "$(heartbeat_kind)" = generic ] || _post=true ;;
+    *:fail)              _url="$_path/fail$_query"; _post=true ;;
+  esac
+  _body=""
+  if [ "$_post" = true ]; then
+    _body="$(mktemp "$WORK_ROOT/vwp.XXXXXX")"
+    { printf '%s\n\n' "$2"; [ -n "${3:-}" ] && tail -n 100 "$3"; } >"$_body" 2>/dev/null || true
+  fi
+  _ok=false
+  for _try in 1 2 3; do
+    if [ -n "$_body" ]; then
+      wget -q -T 10 -O /dev/null --post-file "$_body" "$_url" 2>/dev/null && { _ok=true; break; }
+    else
+      wget -q -T 10 -O /dev/null "$_url" 2>/dev/null && { _ok=true; break; }
+    fi
+    [ "$_try" -lt 3 ] && sleep 3
+  done
+  [ -n "$_body" ] && rm -f "$_body"
+  [ "$_ok" = true ] || log "WARNING: heartbeat ($1) to $(describe_heartbeat) failed"
+  return 0
+}
+
+# run_monitored <command...>: run it with output captured, then report success/failure
+run_monitored() {
+  check_heartbeat_url
+  _log="$(mktemp "$WORK_ROOT/vwl.XXXXXX")"
+  _t0="$(date +%s)"
+  send_heartbeat start "backup started"
+  { VWB_INNER=1 "$@" 2>&1 && echo 0 >"$_log.rc" || echo "$?" >"$_log.rc"; } | tee "$_log" >&2
+  _rc="$(cat "$_log.rc" 2>/dev/null || echo 1)"
+  _ms=$(( ($(date +%s) - _t0) * 1000 ))
+  if [ "$_rc" = 0 ]; then
+    _msg="$(grep -o 'uploaded .*' "$_log" | tail -n 1 || true)"
+    send_heartbeat success "OK${_msg:+: ${_msg#uploaded }}" "$_log" "$_ms"
+  else
+    _msg="$(grep 'ERROR: ' "$_log" | tail -n 1 | sed 's/.*ERROR: //' || true)"
+    send_heartbeat fail "${_msg:-backup failed with exit code $_rc}" "$_log" "$_ms"
+  fi
+  rm -f "$_log" "$_log.rc"
+  return "$_rc"
+}

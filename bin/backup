@@ -7,15 +7,21 @@
 DB_FILE="${DB_FILE:-db.sqlite3}"
 PRUNE="${PRUNE:-true}"
 
-setup_encryption
-setup_remote
-
 umask 077
 
-# --- single instance lock (cron + manual `docker exec ... backup`) ---
-LOCK="$WORK_ROOT/vw-backup.lock"
-exec 9>"$LOCK"
-flock -n 9 || die "another backup is already running"
+if [ -z "${VWB_INNER:-}" ]; then
+  # single instance lock (cron + manual `docker exec ... backup`); fd 9 is inherited
+  # by the monitored child below, so the lock is held for the whole run
+  exec 9>"$WORK_ROOT/vw-backup.lock"
+  flock -n 9 || die "another backup is already running"
+  if [ -n "$HEARTBEAT_URL" ]; then
+    _rc=0; run_monitored /usr/local/bin/backup "$@" || _rc=$?
+    exit "$_rc"
+  fi
+fi
+
+setup_encryption
+setup_remote
 
 WORK="$(mktemp -d "$WORK_ROOT/vwb.XXXXXX")"
 trap 'gpg_cleanup "$WORK"' EXIT INT TERM

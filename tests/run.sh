@@ -16,21 +16,22 @@ cd "$(dirname "$0")/.." || exit 1
 ROOT="$PWD"
 
 SILO_IMAGE="${SILO_IMAGE:-docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z}"
+HOOK_IMAGE="${HOOK_IMAGE:-docker.io/library/python:3.13-alpine}"
 IMAGE="vw-backup:test"
 ID="vwbt$$"
-NET="$ID"; S3C="$ID-s3"; WRITER="$ID-writer"; DAEMON="$ID-daemon"
+NET="$ID"; S3C="$ID-s3"; WRITER="$ID-writer"; DAEMON="$ID-daemon"; HOOK="$ID-hook"
 UG="$(id -u):$(id -g)"
 S3_KEY="testkey"; S3_SECRET="testsecret123"; BUCKET="bkt"; INST="test"
 
 mkdir -p "$ROOT/tests/.tmp"
 T="$(mktemp -d "$ROOT/tests/.tmp/run.XXXXXX")"
-DATA="$T/data"; KEYS="$T/keys"
-mkdir -p "$DATA" "$KEYS"
+DATA="$T/data"; KEYS="$T/keys"; HOOKD="$T/hook"
+mkdir -p "$DATA" "$KEYS" "$HOOKD"
 
 PASS=0; FAIL=0; FAILED=()
 
 cleanup() {
-  docker rm -f -v "$S3C" "$WRITER" "$DAEMON" >/dev/null 2>&1
+  docker rm -f -v "$S3C" "$WRITER" "$DAEMON" "$HOOK" >/dev/null 2>&1
   docker network rm "$NET" >/dev/null 2>&1
   if [ "${KEEP:-0}" = 1 ]; then echo "kept: $T"; else rm -rf "$T"; fi
 }
@@ -69,6 +70,10 @@ remote_files()  { s3 lsf -q --files-only "s:$BUCKET/$INST" 2>/dev/null; }
 latest_file()   { remote_files | grep '^vw-' | sort | tail -1; }
 count_backups() { remote_files | grep -c '^vw-'; }
 fresh_dir()     { mktemp -d "$T/dir.XXXXXX"; }
+# docker args for an empty data dir (a second -v on /data would be a docker error, not a backup error)
+mkdir -p "$T/empty"; NO_DB=(-e DATA_DIR=/empty -v "$T/empty:/empty")
+# fails_with "<expected error text>" <command...>   command must fail AND print that text
+fails_with()    { local m="$1"; shift; if "$@" >"$T/fw.log" 2>&1; then return 1; fi; grep -q "$m" "$T/fw.log"; }
 
 latest_ext_is() { local f; f="$(latest_file)"; [[ "$f" == *"$1" ]] && [[ "$f" != *"$1".* ]]; }
 
@@ -225,7 +230,7 @@ section "failures never delete anything"
 before="$(count_backups)"
 refute "backup with wrong S3 secret"         vwb -e ENCRYPTION=none -e S3_SECRET_KEY=wrong -- backup
 check  "no backups deleted ($before)"        test "$(count_backups)" -eq "$before"
-refute "backup with no database"             vwb -v "$(fresh_dir):/data" -e ENCRYPTION=none -- backup
+check  "backup with no database fails"       fails_with 'database not found' vwb "${NO_DB[@]}" -e ENCRYPTION=none -- backup
 out="$(fresh_dir)"; echo x >"$out/existing"
 refute "restore into non-empty dir"          vwb -v "$out:/restore" -- restore latest
 
@@ -263,18 +268,81 @@ check  "all zero still keeps the newest"     prune_keeps 1 -e KEEP_DAILY=0 -e KE
 check  "list shows the newest"               grep -q 20261205T225055Z <(vwb -- list)
 
 # ---------------------------------------------------------------------------
+section "monitoring (HEARTBEAT_URL)"
+# fake monitoring endpoint: logs "METHOD PATH BODY:'...'" per request; paths containing /bad -> 404
+cat >"$HOOKD/server.py" <<'PY'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def handle_any(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n).decode(errors="replace")
+        with open("/hook/req.log", "a") as f:
+            f.write(f"{self.command} {self.path} BODY:{body!r}\n")
+        self.send_response(404 if "/bad" in self.path else 200)
+        self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"OK")
+    do_GET = do_POST = handle_any
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+PY
+docker run -d --name "$HOOK" --network "$NET" -u "$UG" -v "$HOOKD:/hook" "$HOOK_IMAGE" python /hook/server.py >/dev/null
+for _ in $(seq 1 30); do vwb -- sh -c "wget -q -O /dev/null http://$HOOK:8080/ready" >/dev/null 2>&1 && break; sleep 1; done
+: >"$HOOKD/req.log"
+HOOK_URL="http://$HOOK:8080"
+reqs()  { cat "$HOOKD/req.log"; }
+reset() { : >"$HOOKD/req.log"; }
+# bk <docker args...>: age-encrypted backup, output also saved to $T/bk.log
+bk() { vwb -e ENCRYPTION=pubkey -e ENCRYPTION_PUBKEY="$AGE_PUB" "$@" -- backup 2>&1 | tee "$T/bk.log"; return "${PIPESTATUS[0]}"; }
+
+reset
+check  "kuma: backup succeeds"               bk -e HEARTBEAT_URL="$HOOK_URL/api/push/tok123?status=up&msg=OK&ping="
+check  "kuma: sent status=up with details"   grep -qE '^GET /api/push/tok123\?status=up&msg=OK%3A%20vw-test-[0-9TZ]+.tar.gz.age%20%28[0-9]+%20bytes%29%20in%20[0-9]+s&ping=[0-9]+ ' <(reqs)
+check  "kuma: exactly one request"           test "$(reqs | wc -l)" -eq 1
+reset
+check  "kuma: backup without database fails" fails_with 'database not found' bk "${NO_DB[@]}" -e HEARTBEAT_URL="$HOOK_URL/api/push/tok123"
+check  "kuma: sent status=down with error"   grep -qE '^GET /api/push/tok123\?status=down&msg=database%20not%20found' <(reqs)
+reset
+check  "healthchecks: backup succeeds"       bk -e HEARTBEAT_URL="$HOOK_URL/ping/uuid-1"
+check  "healthchecks: /start then success"   diff <(reqs | awk '{print $1, $2}') <(printf 'GET /ping/uuid-1/start\nPOST /ping/uuid-1\n')
+check  "healthchecks: log in body"           grep -q "^POST /ping/uuid-1 BODY:'OK: vw-test-.*done" <(reqs)
+reset
+check  "healthchecks: failing backup fails"  fails_with 'database not found' bk "${NO_DB[@]}" -e HEARTBEAT_URL="$HOOK_URL/ping/uuid-1"
+check  "healthchecks: /start then /fail"     diff <(reqs | awk '{print $1, $2}') <(printf 'GET /ping/uuid-1/start\nPOST /ping/uuid-1/fail\n')
+reset
+reset
+check  "betterstack: backup succeeds"        bk -e HEARTBEAT_URL="$HOOK_URL/api/v1/heartbeat/bs1"
+check  "betterstack: one POST, no /start"    diff <(reqs | awk '{print $1, $2}') <(printf 'POST /api/v1/heartbeat/bs1\n')
+reset
+check  "betterstack: failing backup fails"   fails_with 'database not found' bk "${NO_DB[@]}" -e HEARTBEAT_URL="$HOOK_URL/api/v1/heartbeat/bs1"
+check  "betterstack: POST /fail"             diff <(reqs | awk '{print $1, $2}') <(printf 'POST /api/v1/heartbeat/bs1/fail\n')
+reset
+check  "generic: backup succeeds"            bk -e HEARTBEAT_URL="$HOOK_URL/hook/abc?token=x"
+check  "generic: one plain GET to the URL"   diff <(reqs | awk '{print $1, $2}') <(printf 'GET /hook/abc?token=x\n')
+reset
+check  "generic: failing backup fails"       fails_with 'database not found' bk "${NO_DB[@]}" -e HEARTBEAT_URL="$HOOK_URL/hook/abc"
+check  "generic: no ping on failure"         test ! -s "$HOOKD/req.log"
+reset
+check  "endpoint 404 does not fail backup"   bk -e HEARTBEAT_URL="$HOOK_URL/bad/api/push/x"
+check  "  ...and logs a warning"             grep -q 'WARNING: heartbeat (success)' "$T/bk.log"
+check  "unreachable endpoint does not fail backup" bk -e HEARTBEAT_URL="http://$ID-nothere:8080/api/push/x"
+refute "HEARTBEAT_URL without http(s) is rejected" vwb -e ENCRYPTION=none -e HEARTBEAT_URL=ftp://x --
+
+# ---------------------------------------------------------------------------
 section "daemon mode"
 docker run -d --name "$DAEMON" --network "$NET" -u "$UG" -v "$DATA:/data" -v "$KEYS:/keys:ro" \
   -e INSTANCE="$INST" -e S3_PROVIDER=Minio -e S3_ENDPOINT="http://$S3C:9000" -e S3_BUCKET="$BUCKET" \
   -e S3_ACCESS_KEY="$S3_KEY" -e S3_SECRET_KEY="$S3_SECRET" \
-  -e ENCRYPTION=pubkey -e ENCRYPTION_PUBKEY="$AGE_PUB" \
+  -e ENCRYPTION=pubkey -e ENCRYPTION_PUBKEY="$AGE_PUB" -e HEARTBEAT_URL="$HOOK_URL/api/push/daemon-secret-token" \
   -e RUN_ON_START=true -e SCHEDULE='*/2 * * * * * *' "$IMAGE" >/dev/null
 for _ in $(seq 1 30); do [ "$(docker logs "$DAEMON" 2>&1 | grep -c '\] done')" -ge 2 ] && break; sleep 1; done
 logs="$(docker logs "$DAEMON" 2>&1)"
 check  "logs encryption mode at startup"     grep -q 'encryption: age, recipients: age1' <<<"$logs"
+check  "logs monitoring without the token"   grep -q "monitoring: uptime-kuma at $HOOK:8080\$" <<<"$logs"
+refute "token never appears in logs"         grep -q daemon-secret-token <<<"$logs"
 check  "RUN_ON_START + scheduled run both succeeded" test "$(grep -c '\] done' <<<"$logs")" -ge 2
 refute "no errors in logs"                   grep -qiE 'error|failed' <<<"$logs"
+check  "tini is PID 1, one supercronic (~5 MiB idle)" test "$(docker exec "$DAEMON" sh -c 'cat /proc/1/comm; ps -o comm | grep -c supercronic' | tr '\n' ' ')" = "tini 1 "
 docker rm -f "$DAEMON" >/dev/null
+check  "daemon pinged kuma for each run"     test "$(grep -c 'daemon-secret-token?status=up' <(reqs))" -ge 2
 
 # ---------------------------------------------------------------------------
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$PASS" "$FAIL"

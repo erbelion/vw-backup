@@ -11,6 +11,7 @@ RUN apk add --no-cache \
       sqlite \
       supercronic \
       tar \
+      tini \
       tzdata
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -27,4 +28,5 @@ ENV HOME=/tmp \
     TZ=UTC \
     DATA_DIR=/data
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# tini as PID 1 reaps zombies, so supercronic can run without its own (~10 MB) reaper process
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/entrypoint.sh"]
